@@ -55,6 +55,11 @@ MCP_VERSION="${MCP_VERSION:-$MCP_VERSION_DEFAULT}"
 ASSUME_YES=0
 SKIP_VALIDATE=0
 VERIFY_ONLY=0
+WEB=0
+WEB_BIND="127.0.0.1"
+WEB_PORT="4096"
+WEB_ENV="/etc/opencode-unifi/web.env"
+WEB_UNIT="/etc/systemd/system/opencode-web.service"
 
 NETWORK_VERSION=""
 NET_HOST=""
@@ -99,6 +104,11 @@ Options:
   --skip-validate        Do not contact the console after installing
   --verify-only          Install nothing; only test the console login and the
                          installed MCP server, then report
+  --web                  Also install a systemd service that serves the OpenCode
+                         web UI (opencode-web.service)
+  --web-bind <addr>      Web UI bind address (default: 127.0.0.1, reach it
+                         through an SSH tunnel)
+  --web-port <port>      Web UI port (default: 4096)
   -y, --yes              Non-interactive; the password must come from
                          \$UNIFI_PASSWORD or an existing credentials file
   -h, --help             This help
@@ -123,6 +133,9 @@ while [ $# -gt 0 ]; do
     --mcp-bin)       MCP_BIN="${2:-}"; shift 2 ;;
     --skip-validate) SKIP_VALIDATE=1; shift ;;
     --verify-only)   VERIFY_ONLY=1; shift ;;
+    --web)           WEB=1; shift ;;
+    --web-bind)      WEB_BIND="${2:-}"; shift 2 ;;
+    --web-port)      WEB_PORT="${2:-}"; shift 2 ;;
     -y|--yes)        ASSUME_YES=1; shift ;;
     -h|--help)       usage; exit 0 ;;
     *)               usage >&2; die "unknown option: $1" ;;
@@ -264,6 +277,63 @@ verify_mcp() {
   warn "MCP call failed (state: $state, exit $rc)"
   grep -m3 -iE 'error|unauthori[sz]ed|forbidden|not configured|cannot connect' "$err" | sed 's/^/      /' >&2 || true
   return 1
+}
+
+# ---------------------------------------------------------------------------
+# optional web UI: systemd service running `opencode serve`
+# ---------------------------------------------------------------------------
+setup_web() {
+  step "OpenCode web UI"
+  install -d -m 0700 -o root -g root "$ENV_DIR"
+
+  if [ -s "$WEB_ENV" ]; then
+    ok "reusing the password in $WEB_ENV"
+  else
+    local pw
+    pw=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    ( umask 077; printf 'OPENCODE_PASSWORD=%s\n' "$pw" > "$WEB_ENV" )
+    ok "generated a server password in $WEB_ENV"
+    unset pw
+  fi
+  chown root:root "$WEB_ENV"; chmod 600 "$WEB_ENV"
+
+  cat > "$WEB_UNIT" <<UNIT
+[Unit]
+Description=OpenCode web server (UniFi administration)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment=HOME=/root
+EnvironmentFile=$WEB_ENV
+ExecStart=/usr/local/bin/opencode serve --hostname $WEB_BIND --port $WEB_PORT
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 644 "$WEB_UNIT"
+  ok "$WEB_UNIT (listening on $WEB_BIND:$WEB_PORT)"
+
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if systemctl enable --now opencode-web.service >/dev/null 2>&1; then
+      sleep 2
+      if systemctl is-active --quiet opencode-web.service; then
+        ok "opencode-web.service is active"
+      else
+        warn "service enabled but not active - check: journalctl -u opencode-web.service -n 50 --no-pager"
+      fi
+    else
+      warn "could not enable the service - run: systemctl enable --now opencode-web.service"
+    fi
+  else
+    warn "systemd not detected; start it manually:"
+    warn "  OPENCODE_PASSWORD=\$(sed -n 's/^OPENCODE_PASSWORD=//p' $WEB_ENV) opencode serve --hostname $WEB_BIND --port $WEB_PORT"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -591,6 +661,10 @@ step "MCP end-to-end check"
 VERIFY_OK=0
 verify_mcp && VERIFY_OK=1
 
+if [ "$WEB" -eq 1 ]; then
+  setup_web
+fi
+
 # ---------------------------------------------------------------------------
 # summary
 # ---------------------------------------------------------------------------
@@ -604,6 +678,14 @@ printf '    %-20s %s\n' "agent scope"     "$AGENTS_FILE"
 printf '    %-20s %s\n' "console"         "https://$UDM_HOST ($NET_HOST, Network $NETWORK_VERSION, site $UDM_SITE)"
 printf '    %-20s %s\n' "firewall API"    "$FIREWALL_API"
 printf '    %-20s %s\n' "MCP live read"   "$([ "$VERIFY_OK" -eq 1 ] && echo passed || echo FAILED)"
+
+if [ "$WEB" -eq 1 ]; then
+  printf '    %-20s %s\n' "web UI"         "http://$WEB_BIND:$WEB_PORT (opencode-web.service)"
+  if [ "$WEB_BIND" = "127.0.0.1" ]; then
+    printf '    %-20s %s\n' "web via SSH"    "ssh -L $WEB_PORT:127.0.0.1:$WEB_PORT root@$(hostname 2>/dev/null || echo server)"
+  fi
+  printf '    %-20s %s\n' "web password"   "$WEB_ENV (0600)"
+fi
 
 cat <<EOF
 
@@ -626,5 +708,17 @@ ${C_BOLD}Notes${C_RESET}
   - The MCP runs on stdio on this host and reaches the console over HTTPS
     without certificate verification.
 EOF
+
+if [ "$WEB" -eq 1 ]; then
+  cat <<EOF
+
+${C_BOLD}Web UI${C_RESET}
+  - Browser:  http://$WEB_BIND:$WEB_PORT
+    $( [ "$WEB_BIND" = "127.0.0.1" ] && echo "From your workstation: ssh -L $WEB_PORT:127.0.0.1:$WEB_PORT root@$(hostname 2>/dev/null || echo server)" )
+  - Password: sed -n 's/^OPENCODE_PASSWORD=//p' $WEB_ENV
+  - Logs:     journalctl -u opencode-web.service -f
+  - A login link that skips typing the password: opencode pair
+EOF
+fi
 
 [ "$VERIFY_OK" -eq 1 ] || exit 2
