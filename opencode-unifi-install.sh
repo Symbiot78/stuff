@@ -311,13 +311,65 @@ fi
 # ---------------------------------------------------------------------------
 # base packages
 # ---------------------------------------------------------------------------
+# A Debian installed from a DVD/ISO image keeps a `deb cdrom:[...]` source that
+# cannot work after the disc is gone: every `apt-get update` then exits 100 with
+# "does not have a Release file", even though the online mirrors are fine.
+# Comment those entries out (with a backup) before touching apt.
+disable_cdrom_sources() {
+  local f backup ts changed=0
+  ts=$(date +%Y%m%d%H%M%S)
+
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+    [ -f "$f" ] || continue
+    grep -Eq '^[[:space:]]*deb(-src)?[[:space:]]+(\[[^]]*\][[:space:]]+)?cdrom:' "$f" || continue
+    backup="$f.bak-$ts"
+    cp -p "$f" "$backup"
+    sed -i -E 's|^([[:space:]]*)(deb(-src)?[[:space:]]+(\[[^]]*\][[:space:]]+)?cdrom:.*)$|\1# disabled (CD-ROM source) by opencode-unifi-install: \2|' "$f"
+    ok "commented CD-ROM source in $f (backup: $backup)"
+    changed=1
+  done
+
+  for f in /etc/apt/sources.list.d/*.sources; do
+    [ -f "$f" ] || continue
+    grep -Eq '^URIs:.*cdrom:' "$f" || continue
+    backup="$f.bak-$ts"
+    cp -p "$f" "$backup"
+    awk '
+      BEGIN { RS = ""; ORS = "\n\n" }
+      {
+        if ($0 ~ /(^|\n)URIs:[^\n]*cdrom:/ && $0 !~ /(^|\n)Enabled:/) {
+          n = split($0, line, "\n"); out = ""; done = 0
+          for (i = 1; i <= n; i++) {
+            out = out (i > 1 ? "\n" : "") line[i]
+            if (!done && line[i] ~ /^Types:/) { out = out "\nEnabled: no"; done = 1 }
+          }
+          print out
+        } else print
+      }' "$f" > "$f.new" && mv "$f.new" "$f"
+    ok "disabled CD-ROM entry in $f (backup: $backup)"
+    changed=1
+  done
+
+  [ "$changed" -eq 1 ] || ok "no CD-ROM apt sources present"
+}
+
 step "Base packages"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
+disable_cdrom_sources
+
+if ! apt-get update -qq; then
+  warn "apt-get update failed; re-running with full output:"
+  apt-get update || die "apt-get update failed - fix /etc/apt/sources.list, then re-run this script"
+fi
+
 # curl/ca-certificates: downloads; jq: JSON + login payload; tar/xz-utils/unzip:
 # installer payloads; procps: process tooling.
-apt-get install -y -qq --no-install-recommends \
-  curl ca-certificates jq tar xz-utils unzip procps >/dev/null
+if ! apt-get install -y -qq --no-install-recommends \
+      curl ca-certificates jq tar xz-utils unzip procps >/dev/null; then
+  warn "package install failed; re-running with full output:"
+  apt-get install -y --no-install-recommends curl ca-certificates jq tar xz-utils unzip procps \
+    || die "could not install the base packages"
+fi
 ok "curl ca-certificates jq tar xz-utils unzip procps"
 
 for url in "$OPENCODE_INSTALL_URL" "$UV_INSTALL_URL"; do
